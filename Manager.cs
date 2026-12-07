@@ -30,8 +30,8 @@ using Timer = System.Windows.Forms.Timer;
 [assembly: AssemblyProduct("DeepSeek Harness Manager")]
 [assembly: AssemblyCompany("DeepSeek Harness")]
 [assembly: AssemblyCopyright("Copyright © 2026 DeepSeek Harness")]
-[assembly: AssemblyVersion("1.2.8.0")]
-[assembly: AssemblyFileVersion("1.2.8.0")]
+[assembly: AssemblyVersion("1.2.9.0")]
+[assembly: AssemblyFileVersion("1.2.9.0")]
 
 namespace DshManager
 {
@@ -580,6 +580,8 @@ namespace DshManager
         public static string NodeVersion = "";
         public static string DshVersion = "";
         public static string ResolveError = "";
+        public static string ResolveWarn = ""; // 手动路径失效/回退等非致命提示（诊断页黄字展示）
+        static readonly object ResolveLock = new object(); // Resolve 会写静态解析结果，串行化避免并发覆盖
 
         public static string FindNodeExe()
         {
@@ -784,13 +786,42 @@ namespace DshManager
 
         public static bool Resolve(InstanceRuntime rt)
         {
+            string node, dsh;
+            return Resolve(rt, out node, out dsh);
+        }
+
+        // 解析并返回本次成对的 node/dsh：启动等调用方使用局部值，
+        // 避免“解析返回后再读静态字段”的窗口里被其它线程的解析覆盖（导致 node/dsh 组合错配）。
+        public static bool Resolve(InstanceRuntime rt, out string node, out string dsh)
+        {
+            lock (ResolveLock)
+            {
+                bool ok = ResolveCore(rt);
+                node = NodeExe;
+                dsh = BinJs;
+                return ok;
+            }
+        }
+
+        static bool ResolveCore(InstanceRuntime rt)
+        {
             // 优先级（node 与 dsh 尽量成对匹配，避免"发现到仓库 dsh 却用自带 node"的错配）：
             // 1) 用户手动指定  2) 运行实例发现（已知能工作的组合）  3) 持久化的自动发现  4) 标准查找(自带node/PATH/npx缓存)  5) 实时发现
+            ResolveWarn = "";
             string node = "";
             string dsh = "";
-            // 1) 用户手动指定
-            if (Settings.Data.NodePath.Length > 0 && File.Exists(Settings.Data.NodePath)) node = Settings.Data.NodePath;
-            if (Settings.Data.DshPath.Length > 0 && File.Exists(Settings.Data.DshPath)) dsh = Settings.Data.DshPath;
+            // 1) 用户手动指定（文件不存在时记录回退原因，诊断页黄字提示，避免用户误以为手动路径仍生效）
+            if (Settings.Data.NodePath.Length > 0)
+            {
+                if (File.Exists(Settings.Data.NodePath)) node = Settings.Data.NodePath;
+                else ResolveWarn = "手动指定的 node.exe 不存在：" + Settings.Data.NodePath + "（已回退到自动查找）";
+            }
+            if (Settings.Data.DshPath.Length > 0)
+            {
+                if (File.Exists(Settings.Data.DshPath)) dsh = Settings.Data.DshPath;
+                else ResolveWarn += (ResolveWarn.Length > 0 ? "\n" : "") +
+                    "手动指定的 dsh 入口不存在：" + Settings.Data.DshPath + "（已回退到自动查找）";
+            }
             // 2) 本次会话运行实例发现（成对）
             if (rt != null)
             {
@@ -842,6 +873,14 @@ namespace DshManager
 
         public static string RunCapture(string file, string args, int timeoutMs = 8000)
         {
+            bool timedOut;
+            return RunCapture(file, args, timeoutMs, out timedOut);
+        }
+
+        // 带超时标记的版本：调用方需要区分“超时无响应”和“输出无效”时使用
+        public static string RunCapture(string file, string args, int timeoutMs, out bool timedOut)
+        {
+            timedOut = false;
             try
             {
                 ProcessStartInfo psi = new ProcessStartInfo();
@@ -860,6 +899,7 @@ namespace DshManager
                     var errTask = p.StandardError.ReadToEndAsync();
                     if (!p.WaitForExit(timeoutMs))
                     {
+                        timedOut = true;
                         try { p.Kill(); } catch { }
                         try { p.WaitForExit(2000); } catch { }
                         return ""; // 超时，丢弃不完整输出
@@ -1089,7 +1129,8 @@ namespace DshManager
             rt.AuthUrl = ""; // 每次启动进程都会生成新的访问令牌，旧令牌作废
             try
             {
-                if (!Resolve(rt))
+                string node, dsh;
+                if (!Resolve(rt, out node, out dsh))
                 {
                     rt.LastError = ResolveError;
                     return false;
@@ -1100,8 +1141,8 @@ namespace DshManager
                 string errFile = Path.Combine(Settings.LogsDir, rt.Cfg.Slug + "-" + stamp + ".err.log");
 
                 ProcessStartInfo psi = new ProcessStartInfo();
-                psi.FileName = NodeExe;
-                psi.Arguments = "\"" + BinJs + "\" web --host " + rt.Cfg.Host + " --port " + rt.Cfg.Port;
+                psi.FileName = node;
+                psi.Arguments = "\"" + dsh + "\" web --host " + rt.Cfg.Host + " --port " + rt.Cfg.Port;
                 psi.WorkingDirectory = Settings.AppDir;
                 psi.UseShellExecute = false;
                 psi.CreateNoWindow = true;
@@ -2970,6 +3011,10 @@ namespace DshManager
         SectionLabel lblSvcBar;     // 诊断页：动作条左侧汇总
         SectionLabel lblSvcSummary; // 概览页：本机 DSH 服务汇总/告警（点击跳到诊断页）
         TextBox tbNodePath, tbDshPath;
+        PillButton btnNodeBrowse, btnDshBrowse; // 路径行「选择」（校验期间两行一起锁定）
+        PillButton btnNodeAuto, btnDshAuto; // 「自动」：清除对应手动路径，恢复自动发现
+        bool resolvingPaths;     // 后台重新解析 node/dsh 进行中
+        bool pendingPathResolve; // 解析途中又有新请求：完成后补跑一次，避免连点丢失
 
         public MainForm(bool minimized)
         {
@@ -4043,7 +4088,7 @@ namespace DshManager
             btnRe.Label = "重新检测";
             btnRe.Location = new Point((int)Ui.P(14), (int)Ui.P(7));
             btnRe.Size = new Size((int)Ui.P(96), (int)Ui.P(32));
-            btnRe.Click += delegate { RunDiag(); ScanServices(); }; // 一并重新扫描本机 DSH 服务
+            btnRe.Click += delegate { ReresolveAndRefresh(); ScanServices(); }; // 重新解析路径 + 重新扫描本机 DSH 服务
             bar.Controls.Add(btnRe);
 
             PillButton btnCopy = new PillButton();
@@ -4122,7 +4167,7 @@ namespace DshManager
             tbNodePath.Size = new Size((int)Ui.P(430), (int)Ui.P(22));
             pathBar.Controls.Add(tbNodePath);
 
-            PillButton btnNodeBrowse = new PillButton();
+            btnNodeBrowse = new PillButton();
             btnNodeBrowse.Kind = PillButton.Variant.Ghost;
             btnNodeBrowse.Label = "选择";
             btnNodeBrowse.Location = new Point((int)Ui.P(452), (int)Ui.P(24));
@@ -4133,16 +4178,70 @@ namespace DshManager
                 {
                     d.Title = "选择 node.exe";
                     d.Filter = "node.exe|node.exe";
-                    if (d.ShowDialog(this) == DialogResult.OK)
+                    if (d.ShowDialog(this) != DialogResult.OK) return;
+                    string picked = d.FileName;
+                    // 先校验再保存：选错文件（改了名的 exe 等）不应写进配置，否则要到启动服务才暴露
+                    btnNodeBrowse.Enabled = false;
+                    btnDshBrowse.Enabled = false; // 同一时间只允许校验一行，避免 dsh 用尚未保存的新 node
+                    btnNodeBrowse.Label = "校验中";
+                    btnNodeBrowse.Invalidate();
+                    btnNodeAuto.Enabled = false; // 校验期间禁止「自动」，避免结果回写与清除操作打架
+                    Task.Run(delegate
                     {
-                        Settings.Data.NodePath = d.FileName;
-                        Settings.Save();
-                        tbNodePath.Text = d.FileName;
-                        RunDiag();
-                    }
+                        bool timedOut;
+                        // 校验给 15s：冷启动/慢盘下 node 也可能明显慢于默认 8s
+                        string ver = DshService.RunCapture(picked, "--version", 15000, out timedOut).Trim();
+                        bool ok = Regex.IsMatch(ver, @"^v\d+\.\d+\.\d+");
+                        SafeInvoke(delegate
+                        {
+                            btnNodeBrowse.Enabled = true;
+                            btnDshBrowse.Enabled = true;
+                            btnNodeBrowse.Label = "选择";
+                            btnNodeBrowse.Invalidate();
+                            UpdatePathButtons();
+                            if (!ok)
+                            {
+                                if (timedOut)
+                                {
+                                    // 超时不等同于“文件无效”：慢环境里可能是有效的，交用户决定是否仍然保存
+                                    if (MsgBox.Show(this, "校验 node.exe 超时（15 秒内未返回版本号）：\n" + picked +
+                                        "\n\n是否仍然保存该路径？", "校验超时",
+                                        MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes) return;
+                                }
+                                else
+                                {
+                                    MsgBox.Show(this, "所选文件不是有效的 node.exe：\n" + picked +
+                                        "\n\n无法获取版本号（返回：" + (ver.Length == 0 ? "无响应" : ver) + "）。",
+                                        "路径无效", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                                    return;
+                                }
+                            }
+                            Settings.Data.NodePath = picked;
+                            Settings.Save();
+                            tbNodePath.Text = picked;
+                            UpdatePathButtons();
+                            ReresolveAndRefresh();
+                        });
+                    });
                 }
             };
             pathBar.Controls.Add(btnNodeBrowse);
+
+            btnNodeAuto = new PillButton();
+            btnNodeAuto.Kind = PillButton.Variant.Ghost;
+            btnNodeAuto.Label = "自动";
+            btnNodeAuto.Location = new Point((int)Ui.P(512), (int)Ui.P(24));
+            btnNodeAuto.Size = new Size((int)Ui.P(52), (int)Ui.P(26));
+            btnNodeAuto.Enabled = Settings.Data.NodePath.Length > 0;
+            btnNodeAuto.Click += delegate
+            {
+                Settings.Data.NodePath = "";
+                Settings.Save();
+                tbNodePath.Text = "";
+                UpdatePathButtons();
+                ReresolveAndRefresh();
+            };
+            pathBar.Controls.Add(btnNodeAuto);
 
             Label lDsh = new Label();
             lDsh.Text = "dsh 入口（可选）";
@@ -4166,7 +4265,7 @@ namespace DshManager
             tbDshPath.Size = new Size((int)Ui.P(430), (int)Ui.P(22));
             pathBar.Controls.Add(tbDshPath);
 
-            PillButton btnDshBrowse = new PillButton();
+            btnDshBrowse = new PillButton();
             btnDshBrowse.Kind = PillButton.Variant.Ghost;
             btnDshBrowse.Label = "选择";
             btnDshBrowse.Location = new Point((int)Ui.P(452), (int)Ui.P(66));
@@ -4177,16 +4276,79 @@ namespace DshManager
                 {
                     d.Title = "选择 dsh 入口脚本（bin.js）";
                     d.Filter = "JS 文件|*.js;*.mjs;*.cjs|所有文件|*.*";
-                    if (d.ShowDialog(this) == DialogResult.OK)
+                    if (d.ShowDialog(this) != DialogResult.OK) return;
+                    string picked = d.FileName;
+                    btnDshBrowse.Enabled = false;
+                    btnNodeBrowse.Enabled = false; // 同一时间只允许校验一行
+                    btnDshBrowse.Label = "校验中";
+                    btnDshBrowse.Invalidate();
+                    btnDshAuto.Enabled = false; // 校验期间禁止「自动」，避免结果回写与清除操作打架
+                    Task.Run(delegate
                     {
-                        Settings.Data.DshPath = d.FileName;
-                        Settings.Save();
-                        tbDshPath.Text = d.FileName;
-                        RunDiag();
-                    }
+                        // 校验 dsh 入口需要 node：优先手动指定的 node，其次当前解析结果/自动查找
+                        string node = Settings.Data.NodePath;
+                        if (node.Length == 0 || !File.Exists(node)) node = DshService.NodeExe;
+                        if (node.Length == 0 || !File.Exists(node)) node = DshService.FindNodeExe();
+                        string ver = "";
+                        bool ok = false;
+                        bool timedOut = false;
+                        if (node.Length > 0 && File.Exists(node))
+                        {
+                            ver = DshService.RunCapture(node, "\"" + picked + "\" --version", 15000, out timedOut).Trim();
+                            ok = Regex.IsMatch(ver, @"^\d+\.\d+\.\d+");
+                        }
+                        SafeInvoke(delegate
+                        {
+                            btnDshBrowse.Enabled = true;
+                            btnNodeBrowse.Enabled = true;
+                            btnDshBrowse.Label = "选择";
+                            btnDshBrowse.Invalidate();
+                            UpdatePathButtons();
+                            if (!ok)
+                            {
+                                if (timedOut)
+                                {
+                                    // 超时不等同于“文件无效”：慢环境里可能是有效的，交用户决定是否仍然保存
+                                    if (MsgBox.Show(this, "校验 dsh 入口超时（15 秒内未返回版本号）：\n" + picked +
+                                        "\n\n是否仍然保存该路径？", "校验超时",
+                                        MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes) return;
+                                }
+                                else
+                                {
+                                    string msg = (node.Length == 0 || !File.Exists(node))
+                                        ? "尚未找到可用的 node.exe，无法校验 dsh 入口。\n请先在上一行指定 node.exe，再选择 dsh 入口。"
+                                        : "所选文件不是有效的 dsh 入口：\n" + picked +
+                                          "\n\n无法通过 node 执行 --version（返回：" + (ver.Length == 0 ? "无响应" : ver) + "）。";
+                                    MsgBox.Show(this, msg, "路径无效", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                                    return;
+                                }
+                            }
+                            Settings.Data.DshPath = picked;
+                            Settings.Save();
+                            tbDshPath.Text = picked;
+                            UpdatePathButtons();
+                            ReresolveAndRefresh();
+                        });
+                    });
                 }
             };
             pathBar.Controls.Add(btnDshBrowse);
+
+            btnDshAuto = new PillButton();
+            btnDshAuto.Kind = PillButton.Variant.Ghost;
+            btnDshAuto.Label = "自动";
+            btnDshAuto.Location = new Point((int)Ui.P(512), (int)Ui.P(66));
+            btnDshAuto.Size = new Size((int)Ui.P(52), (int)Ui.P(26));
+            btnDshAuto.Enabled = Settings.Data.DshPath.Length > 0;
+            btnDshAuto.Click += delegate
+            {
+                Settings.Data.DshPath = "";
+                Settings.Save();
+                tbDshPath.Text = "";
+                UpdatePathButtons();
+                ReresolveAndRefresh();
+            };
+            pathBar.Controls.Add(btnDshAuto);
 
             return page;
         }
@@ -4934,6 +5096,39 @@ namespace DshManager
                 1800000); // 30 分钟整体超时
         }
 
+        // 手动路径变更后重新解析：Resolve 内含 node --version 等进程调用（各最长 8s），必须放后台线程；
+        // 完成后统一刷新诊断页 / 概览环境卡 / 关于页版本。解析期间只保留最后一次请求（pending），避免连点丢更新。
+        void ReresolveAndRefresh()
+        {
+            if (resolvingPaths) { pendingPathResolve = true; return; }
+            resolvingPaths = true;
+            if (activeTab == "diag" && diagBox != null) AppendDiag("正在重新检测 node / dsh …", Theme.Current.TextMuted);
+            Task.Run(delegate
+            {
+                DshService.Resolve();
+                SafeInvoke(delegate
+                {
+                    resolvingPaths = false;
+                    resolveKicked = true; // 概览环境卡的懒加载解析无需再跑
+                    if (activeTab == "diag") RunDiag();
+                    RefreshOverview();
+                    RefreshAbout();
+                    UpdatePathButtons();
+                    if (pendingPathResolve)
+                    {
+                        pendingPathResolve = false;
+                        ReresolveAndRefresh();
+                    }
+                });
+            });
+        }
+
+        void UpdatePathButtons()
+        {
+            if (btnNodeAuto != null) { btnNodeAuto.Enabled = Settings.Data.NodePath.Length > 0; btnNodeAuto.Invalidate(); }
+            if (btnDshAuto != null) { btnDshAuto.Enabled = Settings.Data.DshPath.Length > 0; btnDshAuto.Invalidate(); }
+        }
+
         void RunDiag()
         {
             if (diagBox == null) return;
@@ -4955,6 +5150,11 @@ namespace DshManager
             AppendDiag("环境自检", Theme.Current.Accent);
             AppendDiag("  node  : " + (DshService.NodeExe.Length > 0 ? DshService.NodeExe + "  (" + DshService.NodeVersion + ")" : "未找到 ✗"), ok ? Theme.Current.LogText : Theme.Current.LogErr);
             AppendDiag("  dsh   : " + (DshService.BinJs.Length > 0 ? DshService.BinJs + "  (" + DshService.DshVersion + ")" : "未找到 ✗"), ok ? Theme.Current.LogText : Theme.Current.LogErr);
+            if (DshService.ResolveWarn.Length > 0)
+            {
+                foreach (string w in DshService.ResolveWarn.Split('\n'))
+                    if (w.Trim().Length > 0) AppendDiag("  " + w.Trim(), Theme.Current.LogWarn);
+            }
             AppendDiag("  DSH_HOME: " + dshHome, Theme.Current.LogText);
             AppendDiag("  应用目录: " + Settings.AppDir, Theme.Current.LogText);
             AppendDiag("  日志目录: " + Settings.LogsDir, Theme.Current.LogText);
